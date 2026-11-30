@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 ###############################################################################
-declare -a sshHosts=(github.com bitbucket.org)
+declare -a sshHosts=(github.com ssh.bitbucket.org)
 sharedHostsFile=/etc/ssh/ssh_known_hosts
 
 # Start by deleting all old keys from the central SSH service and every

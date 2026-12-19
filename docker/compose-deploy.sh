@@ -230,10 +230,10 @@ if $_hasErrors; then
 fi
 
 # Identify whether there are any new images to deploy
-imageIDFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
+imageListFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
 if $_deployPortable; then
-	if [ ! -f "$imageIDFile" ]; then
-		logWarning "Image deployment requested, but no image ID file found at ${imageIDFile}.  To suppress this warning, disable portable deployment or build the image(s) to ${_imagesDirectory}." >&2
+	if [ ! -f "$imageListFile" ]; then
+		logWarning "Image deployment requested, but no portable image list found at ${imageListFile}.  To suppress this warning, disable portable deployment or build the image(s) to ${_imagesDirectory}." >&2
 		_deployPortable=false
 	fi
 fi
@@ -365,26 +365,46 @@ EOC
 
 	# Optionally deploy the Docker image via portable image files
 	if $_deployPortable; then
-		# Copy the image file(s) and register them on the remote host
-		while IFS=$'\a' read -r imageRef imageID imageFile; do
-			imageName=${imageRef%%:*}
+		# Copy each portable archive and tag the image loaded on the target
+		while IFS=$'\t' read -r imageRef imageFile; do
+			imageName=${imageRef%:*}
 			shortFileName=$(basename "$imageFile")
 			destinationFile="${_destinationDir}/${shortFileName}"
 
 			logLine "Copying portable image ${imageFile} to ${deployToHost}..."
-			scp -o StrictHostKeyChecking=no "$imageFile" "${deployToHost}":${_destinationDir}/
-
-			logLine "Registering ${imageName} on ${deployToHost}..."
-			silentSsh "${deployToHost}" <<-EOR
-				docker image load -i ${destinationFile} \
-					&& docker image tag ${imageID} ${imageName}:latest \
-					&& rm -f ${destinationFile}
-				exit $?
-EOR
-			if [ 0 -ne $? ]; then
-				errorOut 9 "Failed to register ${destinationFile} on ${deployToHost}!" >&2
+			if ! scp -o StrictHostKeyChecking=no "$imageFile" "${deployToHost}:${destinationFile}"; then
+				errorOut 9 "Failed to copy ${imageFile} to ${deployToHost}!"
 			fi
-		done < <(tr \\t \\a <"$imageIDFile")
+
+			printf -v remoteArchive '%q' "$destinationFile"
+			printf -v remoteExpectedRef '%q' "$imageRef"
+			printf -v remoteLatestRef '%q' "${imageName}:latest"
+			logLine "Registering ${imageRef} on ${deployToHost}..."
+			if ! silentSsh "${deployToHost}" <<-EOR
+				archiveFile=${remoteArchive}
+				expectedRef=${remoteExpectedRef}
+				latestRef=${remoteLatestRef}
+				trap 'rm -f -- "\$archiveFile"' EXIT
+
+				if ! loadOutput=\$(docker image load -i "\$archiveFile"); then
+					printf '%s\n' "\$loadOutput"
+					exit 1
+				fi
+				printf '%s\n' "\$loadOutput"
+
+				# The archive contains one versioned tag, possibly registry-qualified.
+				loadedRef=\$(printf '%s\n' "\$loadOutput" | sed -n 's/^Loaded image: //p')
+				if [ "\${loadedRef##*/}" != "\$expectedRef" ] ||
+					[ "\$(printf '%s\n' "\$loadedRef" | wc -l)" -ne 1 ]; then
+					echo "ERROR:  Expected one loaded image matching \$expectedRef." >&2
+					exit 1
+				fi
+				docker image tag "\$loadedRef" "\$latestRef"
+			EOR
+			then
+				errorOut 9 "Failed to register ${destinationFile} on ${deployToHost}!"
+			fi
+		done <"$imageListFile"
 	else
 		# Pull the image from the Docker Registry
 		logLine "Pulling the image from the Docker Registry on ${deployToHost}..."

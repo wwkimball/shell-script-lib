@@ -440,9 +440,9 @@ if $_makePortable; then
 		mkdir "$_imagesDirectory"
 	fi
 
-	imageIDFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
-	if [ -f "$imageIDFile" ]; then
-		rm -f "$imageIDFile"
+	imageListFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
+	if [ -f "$imageListFile" ]; then
+		rm -f "$imageListFile"
 	fi
 fi
 
@@ -705,25 +705,24 @@ for buildService in "${buildServices[@]}"; do
 		continue
 	fi
 
-	# Track the ID of the new image for deployment
-	savedImageID=$(docker images --format="{{.ID}}" ${dockerImageRef})
-	if [ 0 -ne $? ]; then
-		errorOut 17 "Could not determine the ID of the new image!"
-	fi
-	echo -e "${dockerImageBaseName}:${dockerImageVersion}\t${savedImageID}\t${portableQualifiedFile}" >>"$imageIDFile"
-
 	# Save a portable copy of each new image
 	logLine "Deleting any old portable copies of ${dockerFileBaseName}..."
-	rm "$_imagesDirectory"/${dockerFileBaseName}-*.tar.bz
+	rm -f "$_imagesDirectory"/"${dockerFileBaseName}"-*.tar.bz
 
 	logInfo "Saving a portable copy of the newest image, ${dockerImageRef}, as ${portableQualifiedFile}..."
 	docker image save "$dockerImageRef" | bzip2 >"$portableQualifiedFile"
-	retValCompress=${PIPESTATUS[1]}
-	retValSave=${PIPESTATUS[0]}
-	if [ 0 -ne $retValSave ]; then
-		errorOut 18 "Could not save the new image; got exit code, ${retValSave}!"
-	elif [ 0 -ne $retValCompress ]; then
-		errorOut 19 "Could not compress the new image; got exit code, ${retValCompress}!"
+	archiveExitCodes=("${PIPESTATUS[@]}")
+	if [ "${archiveExitCodes[0]}" -ne 0 ] || [ "${archiveExitCodes[1]}" -ne 0 ]; then
+		rm -f -- "$portableQualifiedFile"
+		if [ "${archiveExitCodes[0]}" -ne 0 ]; then
+			errorOut 18 "Could not save the new image; got exit code, ${archiveExitCodes[0]}!"
+		fi
+		errorOut 19 "Could not compress the new image; got exit code, ${archiveExitCodes[1]}!"
+	fi
+
+	if ! printf '%s\t%s\n' "${dockerImageBaseName}:${dockerImageVersion}" \
+		"$portableQualifiedFile" >>"$imageListFile"; then
+		errorOut 19 "Could not record the portable image, ${portableQualifiedFile}!"
 	fi
 
 	cat <<EOF
@@ -733,7 +732,7 @@ You can import the new image using this command (it will be version-tagged):
 
 When you want the newly imported image to additionally be tagged 'latest', also
 run:
-	docker image tag ${savedImageID} ${shortDockerImageName}:latest
+	docker image tag ${dockerImageRef} ${dockerImageBaseName}:latest
 
 EOF
 done

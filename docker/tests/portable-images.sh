@@ -389,7 +389,7 @@ grep -Fxq "Portable image list:  ${imageList}" output
 test "$(wc -l <"$imageList")" -eq 3
 while IFS=$'\t' read -r imageRef archiveFile; do
 	test -s "$archiveFile"
-	grep -Fxq "    $imageRef" output
+	grep -Fxq "  * $imageRef" output
 done <"$imageList"
 grep -q '^example.invalid:5443/team/app:1.0.0-1' "$imageList"
 

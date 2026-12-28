@@ -38,12 +38,17 @@
 #   script will have NO EFFECT on the built image but rather only upon a local
 #   instance of its container.  Further, this script will NOT have access to the
 #   context of this parent script.  The container will be started to facilitate
-#   script execution.  Set or omit --start to indicate whether you wish for the
-#   container to remain running upon completion.  The script file must be in the
-#   project directory -- two directory levels higher than the directory
-#   containing this parent script -- but it does not need to be executable.
+#   script execution.  Place the script in the project directory, two levels
+#   above the directory containing this script.  It need not be executable.  The
+#   shell starts with errexit (set -e) enabled, so an unhandled command failure
+#   will stop the hook before the next command runs.  A nonzero hook exit fails
+#   the build with code 13.  Handle expected failures with if or ||.  Use `set
+#   +e` to opt out.  Changes to files on writable bind mounts persist even if
+#   the hook fails.  A failed development hook leaves its stopped container
+#   for diagnostics until the next development build of that service.  In
+#   all other stages, Docker removes the container on exit.
 #
-# Copyright 2021, 2024, 2025 William W. Kimball, Jr., MBA, MSIS
+# Copyright 2021, 2024, 2025, 2026 William W. Kimball, Jr., MBA, MSIS
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -69,10 +74,15 @@ DEPLOY_STAGE_LAB=lab
 DEPLOY_STAGE_QA=qa
 DEPLOY_STAGE_STAGING=staging
 DEPLOY_STAGE_PRODUCTION=production
+
+# Derive the label key from the project directory.  Keep the full hook
+# path as its value to distinguish projects that share the same name.
+HOOK_LABEL=${PROJECT_DIRECTORY##*/}
+HOOK_LABEL="${HOOK_LABEL//[![:alnum:]._-]/-}.development-hook"
 readonly MY_VERSION MY_DIRECTORY PROJECT_DIRECTORY LIB_DIRECTORY \
 	DOCKER_DIRECTORY COMPOSE_BASE_FILE DEPLOY_STAGE_DEVELOPMENT \
 	DEPLOY_STAGE_LAB DEPLOY_STAGE_QA DEPLOY_STAGE_STAGING \
-	DEPLOY_STAGE_PRODUCTION
+	DEPLOY_STAGE_PRODUCTION HOOK_LABEL
 
 # Import the shell helpers
 if ! source "${LIB_DIRECTORY}/shell-helpers.sh"; then
@@ -96,6 +106,8 @@ fi
 _bakedDir="${TMPDIR:-$(dirname $(mktemp -u))}"
 _buildWithCache=true
 _cleanResources=false
+_destroyVolumes=false
+_retainImages=1
 _deployStage=$DEPLOY_STAGE_DEVELOPMENT
 _hasErrors=false
 _imagesDirectory="${DOCKER_DIRECTORY}/images"
@@ -104,7 +116,6 @@ _makePortable=true
 _progressMode=auto
 _pushImages=true
 _saveBakedFile=false
-_servicesRunning=false
 _startEnvironment=false
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -164,8 +175,8 @@ Builds the Docker image(s) for this project.  OPTIONS include:
        default temporary directory is used and the baked file is automatically
        destroyed when the script exits.
   -c, --clean
-       Clean the Docker resources before building.  The default is to NOT
-       clean the resources.
+       Remove the stack and its images before building.  Preserve volumes
+       unless you also specify --destroy-volumes.
   -d DEPLOY_STAGE, --stage DEPLOY_STAGE
        Indicate which deployment stage to run against.  This controls which
        Docker Compose override file is used based on the presence of the
@@ -178,7 +189,8 @@ Builds the Docker image(s) for this project.  OPTIONS include:
          * ${DEPLOY_STAGE_PRODUCTION}
        The default is ${_deployStage}.  For the ${DEPLOY_STAGE_DEVELOPMENT}
        mode, this setting also implies that the --no-portable and --no-push
-       options are set.
+       options are set.  Development builds also stop the local stack before
+       building and retain failed build hook containers for inspection.
   -h, --help
        Display this help message and exit.
   -I, --no-portable
@@ -204,6 +216,10 @@ Builds the Docker image(s) for this project.  OPTIONS include:
        in order to properly version and build-tag Docker images via this script.
        The default is:
        ${_imageVersionFile}.
+  --retain-images COUNT
+       Keep COUNT numbered releases per image name on the build host.
+       The minimum and default are 1, which keeps only the current release.
+       Use 2 or more to keep the previous release(s) as well.
   -S, --with-scout
        Enable Docker Scout security scanning for images built by this script.
        Because most Docker installations do not include Scout, this option is
@@ -217,6 +233,9 @@ Builds the Docker image(s) for this project.  OPTIONS include:
        after the operation completes.  Implies --no-portable and --no-push.
   -v, --version
        Display the version of this script and exit.
+  -y, --destroy-volumes
+       Set with --clean to also remove the project's Compose volumes and their
+       data.  Ignored when --clean is not also set.
 
 BUILD_SERVICE   One or more space-delimited names of services to build.
                 Defaults to all services defined in the Docker Compose file
@@ -264,19 +283,38 @@ EOHELP
 			fi
 			;;
 
+		--retain-images)
+			if [ -z "$2" ]; then
+				logError "Missing value for $1 option!"
+				_hasErrors=true
+			else
+				if [[ $2 =~ ^[1-9][0-9]{0,8}$ ]]; then
+					_retainImages=$2
+				else
+					logError "Expected a positive integer for $1."
+					_hasErrors=true
+				fi
+				shift
+			fi
+			;;
+
 		-S|--with-scout)
 			_withDockerScout=true
 			;;
 
 		-s|--start)
 			_startEnvironment=true
-			makePortable=false
-			pushImages=false
+			_makePortable=false
+			_pushImages=false
 			;;
 
 		-v|--version)
 			echo "$0 ${MY_VERSION}"
 			exit 0
+			;;
+
+		-y|--destroy-volumes)
+			_destroyVolumes=true
 			;;
 
 		--)	# Explicit end of options
@@ -296,6 +334,12 @@ EOHELP
 
 	shift
 done
+
+# Enforce:  --destroy-volumes may be set only with --clean
+if $_destroyVolumes && ! $_cleanResources; then
+	logWarning "Ignoring --destroy-volumes because --clean was not set."
+	_destroyVolumes=false
+fi
 
 # Any remaining arguments are assumed to be the names of services to build
 if [ 0 -lt $# ]; then
@@ -350,16 +394,18 @@ if $_saveBakedFile; then
 	bakedComposeFile="${_bakedDir}/docker-compose.${_deployStage}.baked.yaml"
 	if [ ! -d "$_bakedDir" ]; then
 		if ! mkdir -p "$_bakedDir"; then
-			errorOut 2 "Unable to create ${_bakedDir}!"
+			errorOut 24 "Unable to create ${_bakedDir}!"
 		fi
 	fi
 	if [ -e "$bakedComposeFile" ]; then
 		if ! rm -f "$bakedComposeFile"; then
-			errorOut 3 "Unable to remove ${bakedComposeFile}!"
+			errorOut 25 "Unable to remove ${bakedComposeFile}!"
 		fi
 	fi
 else
-	bakedComposeFile=$(mktemp)
+	if ! bakedComposeFile=$(mktemp); then
+		errorOut 38 "Cannot allocate the temporary Compose file."
+	fi
 	trap "rm -f '$bakedComposeFile'" EXIT
 fi
 dynamicBakeComposeFile "$bakedComposeFile" "$_deployStage" "$DOCKER_DIRECTORY"
@@ -378,7 +424,7 @@ if [ 1 -gt ${#buildServices[@]} ]; then
 
 	# There must be at least one service to build
 	if [ 1 -gt ${#buildServices[@]} ]; then
-		errorOut 1 "Could not determine the services to build!"
+		errorOut 26 "Could not determine the services to build!"
 	else
 		buildMessage="Building all service(s) defined in ${COMPOSE_BASE_FILE}"
 		if [ -n "$overrideComposeFile" ]; then
@@ -392,7 +438,9 @@ fi
 
 # Force certain options when running in development mode; these may not have
 # been set explicitly by the user, but they are required for development.
+isDevelopment=false
 if [ "$_deployStage" == "$DEPLOY_STAGE_DEVELOPMENT" ]; then
+	isDevelopment=true
 	_makePortable=false
 	_pushImages=false
 fi
@@ -406,23 +454,47 @@ infoText+="."
 logLine "$infoText"
 echo
 
+if $isDevelopment; then
+	# Remove stopped diagnostics for the selected services before --clean
+	# removes their images.  The hook itself may have since been deleted.
+	for buildService in "${buildServices[@]}"; do
+		hookPath="${PROJECT_DIRECTORY}/build-post-${buildService}.sh"
+		if ! priorHooks=$(docker container ls --all --no-trunc --quiet \
+			--filter status=exited \
+			--filter "label=${HOOK_LABEL}=$hookPath")
+		then
+			errorOut 52 "Cannot list previous diagnostics for $buildService."
+		fi
+
+		for priorHook in $priorHooks; do
+			# Leave a restarted container alone
+			if ! docker container rm --volumes "$priorHook" >/dev/null; then
+				errorOut 53 "Cannot remove diagnostic container $priorHook."
+			fi
+		done
+	done
+fi
+
 # On request, clean the Docker environment
 if $_cleanResources; then
-	logLine "Cleaning the Docker environment..."
-	dockerCompose "$bakedComposeFile" "" \
-		--profile "$_deployStage" \
-		down --remove-orphans --rmi all --volumes
-	if [ 0 -ne $? ]; then
+	declare -a cleanOptions=(--remove-orphans --rmi all)
+	if $_destroyVolumes; then
+		cleanOptions+=(--volumes)
+		logInfo "Cleaning the Docker environment (DESTROYING data volumes)..."
+	else
+		logInfo "Cleaning the Docker environment (preserving data volumes)..."
+	fi
+
+	if ! dockerCompose "$bakedComposeFile" "" \
+		--profile "$_deployStage" down "${cleanOptions[@]}"
+	then
 		errorOut 4 "Failed to clean the Docker environment."
 	fi
-else
-	# Stop any running containers
-	logLine "\nStopping any running containers..."
-	dockerCompose "$bakedComposeFile" "" \
-		--profile "$_deployStage" \
-		stop
-	if [ 0 -ne $? ]; then
-		errorOut 5 "Failed to stop any running containers."
+elif $isDevelopment; then
+	if ! dockerCompose "$bakedComposeFile" "" \
+		--profile "$_deployStage" stop
+	then
+		errorOut 5 "Failed to stop the Docker environment."
 	fi
 fi
 
@@ -434,16 +506,27 @@ if [ 0 -ne $? ]; then
 	errorOut 6 "Failed to pull the latest Docker images."
 fi
 
-# When exporting portable images, ensure the target directory exists
+declare -a builtRefs=()
+
+# A build without portable images must not leave an older list active
+imageIDFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
+if ! $_makePortable && [ -e "$imageIDFile" ]; then
+	if ! rm -f -- "$imageIDFile"; then
+		errorOut 28 "Cannot clear the previous portable image list."
+	fi
+fi
+
+# Prepare a new list for portable builds
 if $_makePortable; then
-	if [ ! -d "$_imagesDirectory" ]; then
-		mkdir "$_imagesDirectory"
+	if ! mkdir -p "$_imagesDirectory"; then
+		errorOut 17 "Cannot create image directory ${_imagesDirectory}."
 	fi
 
-	imageIDFile="${_imagesDirectory}/LAST-SAVED-IMAGE-IDS.txt"
-	if [ -f "$imageIDFile" ]; then
-		rm -f "$imageIDFile"
+	# An empty list signals an incomplete build
+	if ! : >"$imageIDFile"; then
+		errorOut 29 "Cannot initialize portable image list, ${imageIDFile}!"
 	fi
+	declare -a portableImages=()
 fi
 
 # Build each new Docker image; switch to the project directory first to help
@@ -452,7 +535,9 @@ fi
 # Docker explicitly prohibits copying files from outside the build context and
 # this project's main files are indeed outside the Docker build context, and
 # reasonably so.
-cd "${PROJECT_DIRECTORY}"
+if ! cd "${PROJECT_DIRECTORY}"; then
+	errorOut 39 "Cannot enter the project directory."
+fi
 
 # Run build-pre.sh when present and executable
 buildPreScript="${PROJECT_DIRECTORY}/build-pre.sh"
@@ -462,6 +547,122 @@ if [ -f "$buildPreScript" ]; then
 		errorOut 7 "Failed to run pre-build script, ${buildPreScript}!  Is it executable?"
 	fi
 fi
+
+###
+# Remove the temporary file in which Docker recorded the hook container ID.
+#
+# @param string $1 The temporary directory created for this hook.
+#
+# @return integer The status of the directory removal.
+##
+function removeHookDirectory() {
+	local hookDirectory=$1
+
+	rm -f "${hookDirectory}/id"
+	rmdir "$hookDirectory"
+}
+
+###
+# Run a service's smoke test in a disposable container of the new image.
+#
+# Use a subshell so that the cleanup trap cannot replace the builder's trap.
+# Stream the test output to the build log.  Keep failed test containers only
+# during development.
+#
+# @param string $1 The name of the service under test.
+# @param string $2 The versioned image to test.
+# @param string $3 The path to the service's post-build script.
+# @param string $@ The remaining arguments to docker run.
+#
+# @return integer One of:
+#   0 on success.
+#   13 if the test container failed.
+#   54 if the temporary directory could not be created.
+#   55 if the container ID could not be read.
+#   56 if the successful test container could not be removed.
+#   57 if Docker reported success without recording a container ID.
+##
+function runServiceHook() {
+	local serviceName=$1
+	local hookImage=$2
+	local hookScript=$3
+	local hookStatus hookDirectory hookID hookDetails
+	shift 3
+	local -a hookOptions=("$@")
+
+	(
+		if $isDevelopment; then
+			if ! hookDirectory=$(mktemp -d); then
+				logError "Cannot allocate a hook ID directory."
+				return 54
+			fi
+
+			trap 'removeHookDirectory "$hookDirectory"' EXIT
+			hookOptions+=(--label "${HOOK_LABEL}=${hookScript}")
+			hookOptions+=(--cidfile "${hookDirectory}/id")
+		else
+			hookOptions+=(--rm)
+		fi
+
+		docker run "${hookOptions[@]}" "$hookImage" /bin/sh -e -s \
+			<"${hookScript}"
+		hookStatus=$?
+
+		if $isDevelopment && [ -s "${hookDirectory}/id" ]; then
+			if ! hookID=$(cat "${hookDirectory}/id"); then
+				logError "Cannot read the hook container ID."
+				return 55
+			fi
+
+			# Preserve the stopped container only when the test failed
+			if [ "$hookStatus" -eq 0 ]; then
+				if ! docker container rm --volumes "$hookID" \
+					>/dev/null
+				then
+					logError "Cannot remove successful hook container $hookID."
+					return 56
+				fi
+			elif hookDetails=$(docker container inspect \
+				--format '{{.State.Status}} {{.Name}}' "$hookID")
+			then
+				case "$hookDetails" in
+					exited\ *)
+						logWarning "Kept container ${hookDetails#exited /}."
+						logLine "Removed on the next development build" \
+							"of ${serviceName}."
+						logLine "    docker logs $hookID"
+						logLine "    docker diff $hookID"
+						logLine "    docker rm --volumes $hookID"
+						;;
+
+					created\ *)
+						# Remove the container if the script never started
+						if ! docker container rm --volumes "$hookID" \
+							>/dev/null
+						then
+							logWarning "Check unstarted hook container $hookID."
+						fi
+						;;
+
+					*)
+						logWarning "Check container ${hookID} (${hookDetails})."
+						;;
+				esac
+			fi
+		elif $isDevelopment && [ "$hookStatus" -eq 0 ]; then
+			logError "Docker returned no container ID for ${serviceName}."
+			return 57
+		fi
+
+		if [ "$hookStatus" -ne 0 ]; then
+			logError "Post-build hook ${hookScript} failed" \
+				"(Docker status ${hookStatus})."
+			return 13
+		fi
+
+		return 0
+	)
+}
 
 for buildService in "${buildServices[@]}"; do
 	# Identify the image name and version
@@ -475,10 +676,15 @@ for buildService in "${buildServices[@]}"; do
 		missingImageNameMessage+="!"
 		errorOut 8 "$missingImageNameMessage"
 	fi
-	longDockerImageName=${imageComposeName%:*}				# Strip version
-	dockerImageVersionedName=${imageComposeName#*/}			# Strip registry, keep user
-	shortDockerImageName="${dockerImageVersionedName%%:*}"	# Strip version
-	dockerImageBaseName=${shortDockerImageName##*/}			# Strip registry and user
+
+	# Strip the version from the final path component.  Keep any port
+	# number specified as part of the registry address.
+	longDockerImageName=$imageComposeName
+	if [[ ${imageComposeName##*/} == *:* ]]; then
+		longDockerImageName=${imageComposeName%:*}
+	fi
+	shortDockerImageName=${longDockerImageName#*/}
+	dockerImageBaseName=${shortDockerImageName##*/}			# Strip registry and repo
 	dockerFileBaseName=${shortDockerImageName//\//-}		# Replace slashes with dashes
 
 	# Identify the next available build number for each service's artifact
@@ -492,6 +698,17 @@ for buildService in "${buildServices[@]}"; do
 	dockerImageRef="${longDockerImageName}:${dockerImageVersion}"
 	portableFileName="${dockerFileBaseName}-${dockerImageVersion}.tar.bz"
 	portableQualifiedFile="${_imagesDirectory}/${portableFileName}"
+
+	# Check for two service names that produce the same archive name
+	if $_makePortable; then
+		for ((fileIndex=1; fileIndex<${#portableImages[@]}; fileIndex+=2)); do
+			if [ "${portableImages[fileIndex]}" = "$portableQualifiedFile" ]
+			then
+				errorOut 30 "Two builds would overwrite the same archive," \
+					"$portableQualifiedFile."
+			fi
+		done
+	fi
 
 	# Reset the version number for this service in the Docker Compose file
 	logLine "Setting image to ${dockerImageRef} at ${imageNameYAMLPath} in ${bakedComposeFile}..."
@@ -533,7 +750,6 @@ for buildService in "${buildServices[@]}"; do
 
 		# Build docker run arguments from compose configuration
 		declare -a dockerRunArgs=()
-		dockerRunArgs+=(--rm)  # Remove container when it exits
 		dockerRunArgs+=(--interactive)  # Keep STDIN open for script input
 
 		# Extract and add environment variables
@@ -616,7 +832,24 @@ for buildService in "${buildServices[@]}"; do
 						continue
 					fi
 
-					dockerRunArgs+=(--mount "type=bind,source=${volumeSource},target=${volumeTarget}")
+					# Preserve the access mode of the original bind mount
+					mountSpec="type=bind,source=${volumeSource}"
+					mountSpec+=",target=${volumeTarget}"
+					if volumeReadOnly=$(printf '%s\n' "$volumeDef" |
+						yaml-get --query='read_only' 2>/dev/null)
+					then
+						case "$volumeReadOnly" in
+							[Tt]rue|1) mountSpec+=",readonly" ;;
+							[Ff]alse|0) ;;
+							*)
+								errorOut 58 "Invalid read_only for" \
+									"${volumeTarget}."
+								;;
+						esac
+					elif [[ $volumeDef == *'"read_only"'* ]]; then
+						errorOut 59 "Unknown read_only for ${volumeTarget}."
+					fi
+					dockerRunArgs+=(--mount "$mountSpec")
 				else
 					logInfo "Skipping empty volume definition."
 				fi
@@ -624,10 +857,12 @@ for buildService in "${buildServices[@]}"; do
 		fi
 
 		# Run the test script in a disposable container
-		if cat "$buildPostServiceScript" | docker run "${dockerRunArgs[@]}" "$serviceImage" /bin/sh -s; then
+		if runServiceHook "$buildService" "$serviceImage" \
+			"$buildPostServiceScript" "${dockerRunArgs[@]}"
+		then
 			logInfo "Post-build script completed successfully."
 		else
-			errorOut 13 "Failed to run the post-build script, ${buildPostServiceScript}, in the ${buildService} container!"
+			exit $?
 		fi
 	fi
 
@@ -644,26 +879,7 @@ for buildService in "${buildServices[@]}"; do
 		errorOut 14 "Could not tag the new image as latest!"
 	fi
 
-	# Delete all old versions of the new image
-	logLine "Deleting old image versions of ${longDockerImageName}..."
-
-	# Get the current image ID to avoid deleting it
-	currentImageID=$(docker images --format="{{.ID}}" "${dockerImageRef}")
-
-	declare -a purgeIDs=($(\
-		docker images \
-			--format="{{.ID}} {{.Tag}}" \
-			"${longDockerImageName}:*" \
-		| grep -v ":latest$" \
-		| grep -v ":${dockerImageVersion}$" \
-		| awk '{print $1}' \
-		| sort -u \
-		| grep -v "^${currentImageID}$"
-	))
-	if [ 0 -lt ${#purgeIDs[@]} ]; then
-		logLine "Deleting old image versions of ${longDockerImageName}:  ${purgeIDs[*]}"
-		echo "${purgeIDs[*]}" | xargs docker rmi --force
-	fi
+	builtRefs+=("$dockerImageRef")
 
 	# Optionally push to the Docker registry
 	if $_pushImages; then
@@ -680,17 +896,16 @@ for buildService in "${buildServices[@]}"; do
 			_extraPushArgs+=(--ansi never)
 		fi
 
-		dockerCompose "$bakedComposeFile" "" \
+		if ! dockerCompose "$bakedComposeFile" "" \
 			--profile "$_deployStage" \
 			"${_extraPushArgs[@]}" \
-			push ${buildService}
-		if [ 0 -ne $? ]; then
+			push "$buildService"
+		then
 			errorOut 15 "Could not push the new versioned image to the registry!"
 		fi
 
 		logLine "Pushing tag, latest, to the registry for the new image..."
-		docker push "${longDockerImageName}:latest"
-		if [ 0 -ne $? ]; then
+		if ! docker push "${longDockerImageName}:latest"; then
 			errorOut 16 "Could not push the 'latest' image to the registry!"
 		fi
 	else
@@ -705,26 +920,38 @@ for buildService in "${buildServices[@]}"; do
 		continue
 	fi
 
-	# Track the ID of the new image for deployment
-	savedImageID=$(docker images --format="{{.ID}}" ${dockerImageRef})
-	if [ 0 -ne $? ]; then
-		errorOut 17 "Could not determine the ID of the new image!"
-	fi
-	echo -e "${dockerImageBaseName}:${dockerImageVersion}\t${savedImageID}\t${portableQualifiedFile}" >>"$imageIDFile"
-
-	# Save a portable copy of each new image
-	logLine "Deleting any old portable copies of ${dockerFileBaseName}..."
-	rm "$_imagesDirectory"/${dockerFileBaseName}-*.tar.bz
-
 	logInfo "Saving a portable copy of the newest image, ${dockerImageRef}, as ${portableQualifiedFile}..."
 	docker image save "$dockerImageRef" | bzip2 >"$portableQualifiedFile"
-	retValCompress=${PIPESTATUS[1]}
-	retValSave=${PIPESTATUS[0]}
-	if [ 0 -ne $retValSave ]; then
-		errorOut 18 "Could not save the new image; got exit code, ${retValSave}!"
-	elif [ 0 -ne $retValCompress ]; then
-		errorOut 19 "Could not compress the new image; got exit code, ${retValCompress}!"
+	archiveExitCodes=("${PIPESTATUS[@]}")
+	if [ "${archiveExitCodes[0]}" -ne 0 ] ||
+		[ "${archiveExitCodes[1]}" -ne 0 ]
+	then
+		rm -f -- "$portableQualifiedFile"
+		if [ "${archiveExitCodes[0]}" -ne 0 ]; then
+			errorOut 18 "Could not save the new image.  Exit code" \
+				"${archiveExitCodes[0]}."
+		fi
+		errorOut 19 "Could not compress the new image.  Exit code" \
+			"${archiveExitCodes[1]}."
 	fi
+
+	# Identify each archive by its versioned tag across Docker daemons
+	portableImages+=("$dockerImageRef" "$portableQualifiedFile")
+
+	# A prefix like app also matches app-proxy.  Keep every archive saved
+	# by this build, even when the service names overlap.
+	for oldArchive in "$_imagesDirectory"/"${dockerFileBaseName}"-*.tar.bz; do
+		if [ ! -f "$oldArchive" ]; then
+			continue
+		fi
+		for ((fileIndex=1; fileIndex<${#portableImages[@]}; fileIndex+=2)); do
+			if [ "$oldArchive" = "${portableImages[fileIndex]}" ]; then
+				# Keep this archive and check the next one
+				continue 2
+			fi
+		done
+		rm -f -- "$oldArchive"
+	done
 
 	cat <<EOF
 
@@ -733,10 +960,27 @@ You can import the new image using this command (it will be version-tagged):
 
 When you want the newly imported image to additionally be tagged 'latest', also
 run:
-	docker image tag ${savedImageID} ${shortDockerImageName}:latest
+	docker image tag ${dockerImageRef} ${longDockerImageName}:latest
 
 EOF
 done
+
+# Replace the empty list only after every archive has been written
+if $_makePortable; then
+	if ! imageListTemp=$(mktemp "${imageIDFile}.XXXXXX"); then
+		errorOut 32 "Could not create a temporary portable image list!"
+	fi
+
+	if ! printf '%s\t%s\n' "${portableImages[@]}" >"$imageListTemp"; then
+		rm -f -- "$imageListTemp"
+		errorOut 51 "Could not write the temporary portable image list!"
+	fi
+
+	if ! mv -f -- "$imageListTemp" "$imageIDFile"; then
+		rm -f -- "$imageListTemp"
+		errorOut 33 "Could not replace the portable image list!"
+	fi
+fi
 
 # Run build-post.sh when present and executable
 buildPostScript="${PROJECT_DIRECTORY}/build-post.sh"
@@ -747,38 +991,64 @@ if [ -f "$buildPostScript" ]; then
 	fi
 fi
 
-if $_servicesRunning; then
-	if ! $_startEnvironment; then
-		# Stop the environment
-		./stop.sh --stage "$_deployStage"
-		if [ 0 -ne $? ]; then
-			errorOut 20 "Failed to stop the environment!"
-		fi
-		_servicesRunning=false
+# Always keep the current release.  Cull older numbered releases by tag in
+# Docker's listing order.
+releasePattern='^[0-9]+(\.[0-9]+)*([._-][[:alnum:]_.-]+)?-[0-9]+$'
+for imageRef in "${builtRefs[@]}"; do
+	imageRepository=${imageRef%:*}
+	if ! releaseTags=$(docker image ls \
+		--format '{{.Tag}}' "${imageRepository}:*")
+	then
+		errorOut 22 "Cannot list local images for $imageRepository."
 	fi
-else
-	if $_startEnvironment; then
-		# Bring up the environment and wait for the primary service to be ready
-		./start.sh --stage "$_deployStage"
-		if [ 0 -ne $? ]; then
-			errorOut 21 "Failed to start the environment!"
+
+	# Count the image just built as the first retained release
+	retainedCount=1
+	while IFS= read -r releaseTag; do
+		if [ "$releaseTag" = "${imageRef##*:}" ]; then
+			continue
 		fi
-		_servicesRunning=true
+		if [[ ! $releaseTag =~ $releasePattern ]]; then
+			continue
+		fi
+
+		if (( retainedCount < _retainImages )); then
+			((retainedCount++))
+		else
+			if ! docker image rm "${imageRepository}:${releaseTag}"; then
+				logWarning "Could not retire ${imageRepository}:${releaseTag}."
+			fi
+		fi
+	done <<<"$releaseTags"
+done
+
+# Let start.sh report startup and explain how to stop the environment
+if $_startEnvironment; then
+	if ! ./start.sh --stage "$_deployStage"; then
+		errorOut 21 "Failed to start the environment!"
 	fi
+elif $isDevelopment; then
+	logLine "\nYour ${_deployStage} images are built and ready!"
+	logLine "To start the environment, run:"
+	logLine "    ./start.sh --stage ${_deployStage}"
 fi
 
-cat <<-EOF
+# Summarize the build artifacts for CI
+if ! $isDevelopment; then
+	logLine "\nBuilt the following images for ${_deployStage}:"
+	for imageRef in "${builtRefs[@]}"; do
+		logLine "  * $imageRef"
+	done
 
-Your ${_deployStage} environment is built and ready!  The local container(s) are
-EOF
-if $_servicesRunning; then
-	cat <<-EOF
-up and running!  To stop the environment, run:
-	./stop.sh --stage ${_deployStage}
-EOF
-else
-	cat <<-EOF
-stopped.  To start the environment, run:
-	./start.sh --stage ${_deployStage}
-EOF
+	if $_pushImages; then
+		logLine "Pushed the versioned and latest tags to the registry."
+	else
+		logLine "Skipped the registry push."
+	fi
+
+	if $_makePortable; then
+		logLine "Portable image list:  ${imageIDFile}"
+	else
+		logLine "Skipped portable image export."
+	fi
 fi

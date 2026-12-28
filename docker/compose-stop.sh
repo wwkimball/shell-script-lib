@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-###############################################################################
+################################################################################
 # Stop the environment with optional cleanup.
 #
 # External control variables:
@@ -20,7 +20,7 @@
 #   common use-case for this script is to clean up the local filesystem after
 #   stopping the environment.
 #
-# Copyright 2021, 2024, 2025 William W. Kimball, Jr., MBA, MSIS
+# Copyright 2021, 2024, 2025, 2026 William W. Kimball, Jr., MBA, MSIS
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -33,7 +33,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-###############################################################################
+################################################################################
 # Constants
 MY_VERSION='2025.04.18-1'
 MY_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,11 +52,14 @@ readonly MY_VERSION MY_DIRECTORY PROJECT_DIRECTORY LIB_DIRECTORY \
 	DEPLOY_STAGE_PRODUCTION
 
 # Switch to the project directory to resolve relative paths
-cd "${PROJECT_DIRECTORY}"
+if ! cd "${PROJECT_DIRECTORY}"; then
+	echo "ERROR:  Cannot enter ${PROJECT_DIRECTORY}." >&2
+	exit 11
+fi
 
 # Import the shell helpers
 if ! source "${LIB_DIRECTORY}/shell-helpers.sh"; then
-	echo "Failed to import shell helpers!" >&2
+	echo "ERROR:  Failed to import shell helpers!" >&2
 	exit 2
 fi
 
@@ -101,7 +104,8 @@ $0 [OPTIONS]
 
 Stops the service(s) of this project.  OPTIONS include:
   -c, --clean
-       Remove all Docker resources for this project EXCEPT volumes.
+       Remove the stack and its images.  Preserve volumes unless you also
+       specify --destroy-volumes.
   -h, --help
        Display this help message and exit.
   -d DEPLOY_STAGE, --stage DEPLOY_STAGE
@@ -118,7 +122,8 @@ Stops the service(s) of this project.  OPTIONS include:
   -v, --version
        Display the version of this script and exit.
   -y, --destroy-volumes
-       Like -c|--clean, but also removes all volumes.
+       With --clean, also remove the project's Compose volumes and their
+       data.  Without --clean, warn and ignore this option.
 
 EOHELP
 			exit 0
@@ -130,7 +135,6 @@ EOHELP
 			;;
 
 		-y|--destroy-volumes)
-			_cleanResources=true
 			_destroyVolumes=true
 			;;
 
@@ -151,6 +155,11 @@ EOHELP
 
 	shift
 done
+
+# Check both options after parsing so their order does not matter
+if $_destroyVolumes && ! $_cleanResources; then
+	logWarning "Ignoring --destroy-volumes without --clean."
+fi
 
 # Verify Docker is running
 if ! docker info >/dev/null 2>&1; then
@@ -179,7 +188,9 @@ else
 
 	# Create a temporary file to hold the baked Docker Compose configuration
 	# file.  Ensure it is destroyed when the script exits.
-	bakedComposeFile=$(mktemp)
+	if ! bakedComposeFile=$(mktemp); then
+		errorOut 12 "Cannot allocate the temporary Compose file."
+	fi
 	trap "rm -f $bakedComposeFile" EXIT
 
 	# Bake the Docker Compose configuration file
@@ -209,22 +220,18 @@ logLine "Stopping the ${_deployStage} environment..."
 # On request, clean the Docker environment
 commandResult=0
 if $_cleanResources; then
-	volumeMode=""
-	volumeComment=" (preserving data volumes)"
+	declare -a cleanOptions=(--remove-orphans --rmi all)
 	if $_destroyVolumes; then
-		volumeMode="--volumes"
-		volumeComment=" (DESTROYING data volumes)"
+		cleanOptions+=(--volumes)
+		logInfo "Cleaning the Docker environment (DESTROYING data volumes)..."
+	else
+		logInfo "Cleaning the Docker environment (preserving data volumes)..."
 	fi
-	logInfo "Cleaning the Docker environment ${volumeComment}..."
-	dockerCompose "$bakedComposeFile" "" \
-		--profile "$_deployStage" \
-		down \
-		--remove-orphans \
-		--rmi all \
-		$volumeMode
-	if [ 0 -ne $? ]; then
-		logError "Failed to clean the Docker environment." >&2
-		exit 2
+
+	if ! dockerCompose "$bakedComposeFile" "" \
+		--profile "$_deployStage" down "${cleanOptions[@]}"
+	then
+		errorOut 4 "Failed to clean the Docker environment."
 	fi
 else
 	# Just stop the environment
@@ -245,9 +252,15 @@ if [ -f "$stopPostScript" ]; then
 	fi
 fi
 
+# Report the original stop failure after running the project hook
+if [ "$commandResult" -ne 0 ]; then
+	errorOut 5 "Failed to stop the Docker environment" \
+		"(Compose status $commandResult)."
+fi
+
 statusLine="\nThe environment is not running"
 if $_cleanResources; then
-	statusLine+=" and all resources have been cleaned up"
+	statusLine+=" and cleanup is complete"
 fi
 statusLine+="."
 logLine "$statusLine"
@@ -260,4 +273,4 @@ else
 	logLine "    ./start.sh --stage ${_deployStage}"
 fi
 
-exit $commandResult
+exit 0

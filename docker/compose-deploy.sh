@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-###############################################################################
+################################################################################
 # Deploy this project to a remote server.
 #
 # A pre-baked Docker Compose configuration file is copied to the remote host
@@ -22,8 +22,13 @@
 #   Compose file.  DO NOT ATTEMPT TO SET ANY ENVIRONMENT VARIABLES YOU INTEND
 #   FOR THIS SCRIPT TO USE (because all such environment variable changes will
 #   be discarded once your script ends).
+# - deploy-pre-cutover.sh, deploy-verify.sh, and deploy-rollback.sh
+#   These optional scripts run on the destination.  Each receives the stage,
+#   baked Compose file, deployment directory, and backup directory, in that
+#   order.  The first can prevent shutdown.  The second verifies startup.
+#   The last can prevent a restart after a failed deployment.
 #
-# Copyright 2021, 2024, 2025 William W. Kimball, Jr., MBA, MSIS
+# Copyright 2021, 2024, 2025, 2026 William W. Kimball, Jr., MBA, MSIS
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -36,7 +41,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-###############################################################################
+################################################################################
 # Constants
 MY_VERSION='2025.04.29-1'
 MY_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -239,15 +244,23 @@ if $_deployPortable; then
 fi
 
 # Build a temporary filesystem to hold the Docker Compose file and other files
-virtualRootDir=$(mktemp -d)
+if ! virtualRootDir=$(mktemp -d); then
+	errorOut 12 "Cannot allocate the temporary deployment directory."
+fi
 virtualLibDir="${virtualRootDir}/lib"
 virtualDockerDir="${virtualRootDir}/docker"
-mkdir -p "$virtualDockerDir"
-trap "rm -rf ${virtualRootDir}" EXIT
+trap 'rm -rf -- "$virtualRootDir"' EXIT
+if ! mkdir -p "$virtualDockerDir"; then
+	errorOut 21 "Cannot create the staging directory."
+fi
+
+# Copy the project scripts and their supporting library
 cp "${PROJECT_DIRECTORY}"/compose.sh "${virtualRootDir}/" 2>/dev/null
 cp "${PROJECT_DIRECTORY}"/{start,start-*}.sh "${virtualRootDir}/" 2>/dev/null
 cp "${PROJECT_DIRECTORY}"/{stop,stop-*}.sh "${virtualRootDir}/" 2>/dev/null
-cp -r "${PROJECT_DIRECTORY}"/lib "${virtualLibDir}/"
+if ! cp -r "${PROJECT_DIRECTORY}"/lib "${virtualLibDir}/"; then
+	errorOut 13 "Cannot stage the library."
+fi
 
 # Identify the Docker Compose override files to use
 overrideComposeFile="${DOCKER_DIRECTORY}/docker-compose.${_deployStage}.yaml"
@@ -290,127 +303,194 @@ yaml-set --nostdin --delete --change='services.*.profiles' "$bakedComposeFile" 2
 deployOverlayDir="${PROJECT_DIRECTORY}/deploy.d"
 if [ -d "${deployOverlayDir}" ]; then
 	logInfo "Copying overlay files from ${deployOverlayDir} to ${virtualRootDir}..."
-	cp -r "${deployOverlayDir}"/* "${virtualRootDir}/"
+	if ! cp -R "${deployOverlayDir}/." "${virtualRootDir}/"; then
+		errorOut 14 "Cannot stage the overlay."
+	fi
 fi
 
 # Remove all Git tracking files from the virtual filesystem
 find "${virtualRootDir}" -name '.git*' -exec rm -rf {} \;
 
-# Deploy to each host
-for deployToHost in "${_deployToHosts[@]}"; do
-	deployToHost="${_deployAsUser}@${deployToHost}"
-	logInfo "Deploying to ${deployToHost}..."
+# Check for the remote activation script before contacting any destination
+remoteScript="${LIB_DIRECTORY}/docker/scripts/activate-deployment.sh"
+if [ ! -r "$remoteScript" ]; then
+	errorOut 15 "Missing remote deployment script!"
+fi
 
-	# Ensure the destination directory exists and is owned by the Docker group
-	logLine "Ensuring the remote deployment directory exists..."
-	silentSsh "${deployToHost}" <<-EOC
-		if [ -d "${_destinationDir}" ]; then
-			cd "$_destinationDir"
-			# Stop the Docker Compose stack, preserving the volumes
-			if [ -f "${_destinationDir}/stop.sh" ]; then
-				"${_destinationDir}"/stop.sh --stage ${_deployStage}
-			elif [ -f "${_destinationDir}/compose.sh" ]; then
-				"${_destinationDir}"/compose.sh \
-					--stage ${_deployStage} \
-					down --remove-orphans --rmi all
-			elif [ -f "${_destinationDir}/docker-compose.yaml" ]; then
-				# Stop and delete the stack except for its volume(s)
-				docker compose -f "${_destinationDir}/docker-compose.yaml" \
-					down --remove-orphans --rmi all
-			else
-				docker compose \
-					down --remove-orphans --rmi all
-			fi
-			if [ 0 -ne \$? ]; then
-				echo "ERROR:  Unable to stop the stack!  Please stop it and destroy or move ${_destinationDir}." >&2
-				exit 127
-			fi
-			# Preserve the old directory by adding a datetime stamp suffix
-			if ! mv "${_destinationDir}" "${_destinationDir}.\$(date +%Y%m%d-%H%M%S.%N)"
+# Include the optional project scripts that run on the destination
+for hookName in deploy-pre-cutover.sh deploy-verify.sh deploy-rollback.sh; do
+	if [ -f "${PROJECT_DIRECTORY}/${hookName}" ]; then
+		if ! cp "${PROJECT_DIRECTORY}/${hookName}" "${virtualRootDir}/"; then
+			errorOut 16 "Cannot stage $hookName."
+		fi
+	fi
+done
+
+# Check every entry before copying the first archive
+imagePattern='^[[:alnum:]][[:alnum:]._:/-]*:[[:alnum:]_.-]+$'
+declare -a portableRefs=()
+declare -a portableFiles=()
+if $_deployPortable; then
+	if [ ! -s "$imageIDFile" ]; then
+		errorOut 17 "Incomplete portable build.  Rebuild before deploying."
+	fi
+
+	while IFS= read -r manifestRow || [ -n "$manifestRow" ]; do
+		imageRef=${manifestRow%%$'\t'*}
+		archiveFile=${manifestRow#*$'\t'}
+		if [[ $manifestRow != *$'\t'* || $archiveFile == *$'\t'* ]]; then
+			errorOut 18 "Expected exactly two fields in $imageIDFile."
+		fi
+		if [[ ! $imageRef =~ $imagePattern || $imageRef == *:latest ]]; then
+			errorOut 22 "Expected a versioned image reference in $imageIDFile."
+		fi
+
+		if [ ! -f "$archiveFile" ]; then
+			errorOut 23 "Missing portable archive for $imageRef."
+		fi
+		if [ ! -s "$archiveFile" ]; then
+			errorOut 24 "Empty portable archive for $imageRef."
+		fi
+		if [ ! -r "$archiveFile" ]; then
+			errorOut 25 "Cannot read the portable archive for $imageRef."
+		fi
+
+		portableRefs+=("$imageRef")
+		portableFiles+=("$archiveFile")
+	done <"$imageIDFile"
+fi
+
+# Use a private sibling so that renames at cutover stay on one filesystem.
+# Copy the application separately from the archives and deployment metadata.
+_destinationDir=${_destinationDir%/}
+if [[ $_destinationDir == / ||
+	! $_destinationDir =~ ^/[[:alnum:]_./-]+$ ||
+	/$_destinationDir/ == */../* ||
+	/$_destinationDir/ == */./* ||
+	$_destinationDir == *//* ||
+	! $_dockerGroup =~ ^[[:alnum:]_.-]+$ ]]
+then
+	errorOut 19 "Expected a safe absolute path and Docker group."
+fi
+
+# Allow space for both the stack and its compressed images
+requiredKB=$(du -sk "$virtualRootDir" | awk '{print $1}')
+for archiveFile in "${portableFiles[@]}"; do
+	archiveKB=$(du -k "$archiveFile" | awk '{print $1}')
+	requiredKB=$((requiredKB + archiveKB))
+done
+
+###
+# Remove a verified temporary directory from the destination host.
+#
+# @param string $1 The user and host passed to SSH.
+# @param string $2 The temporary directory allocated by prepareAndDeploy.
+#
+# @return integer 0 after cleanup or a warning.  The EXIT trap preserves
+#                 the original deployment result.
+##
+function removeStagingDirectory() {
+	local deployHost=$1
+	local incomingDir=$2
+
+	if ! silentSsh "$deployHost" "rm -rf -- \"$incomingDir\""; then
+		logWarning "Remove staging directory ${incomingDir} manually."
+	fi
+
+	return 0
+}
+
+###
+# Stage the validated files and activate the deployment on a single host.
+#
+# Keep the cleanup trap in a subshell.  The parent script has a separate
+# EXIT trap for the local copy of the deployment.
+#
+# @param string $1 The user and host passed to SSH.
+#
+# @return integer One of:
+#   0 on success.
+#   6 if the destination cannot allocate the required space or directory.
+#   7 if the project files could not be copied.
+#   9 if a portable image could not be copied.
+#   10 if the SSH command failed outside the reserved activation range.
+#   20 if the returned directory did not match the expected path.
+#   60 through 119 for failures reported by activate-deployment.sh.
+##
+function prepareAndDeploy() {
+	local deployHost=$1
+	local incomingDir randomSuffix imageIndex remoteArgs activationStatus
+
+	(
+		# Reserve a directory beside the target so the final rename is local
+		set -e
+		if ! incomingDir=$(silentSsh "$deployHost" "
+			set -e
+			mkdir -p '${_destinationDir%/*}/'
+			availableKB=\$(df -Pk '${_destinationDir%/*}/' |
+				awk 'END {print \$4}')
+			test \"\$availableKB\" -ge '$requiredKB'
+			mktemp -d '${_destinationDir}.incoming.XXXXXXXX'
+		"); then
+			logError "Cannot prepare the destination on ${deployHost}."
+			return 6
+		fi
+
+		# Validate the exact path before allowing the EXIT trap to remove it
+		randomSuffix=${incomingDir##*.}
+		if [[ ! $randomSuffix =~ ^[[:alnum:]]{8}$ ||
+			$incomingDir != "${_destinationDir}.incoming.${randomSuffix}" ]]
+		then
+			logError "Unexpected staging directory on ${deployHost}."
+			return 20
+		fi
+		trap 'removeStagingDirectory "$deployHost" "$incomingDir"' EXIT
+
+		# Keep the archives outside the directory that will become live
+		if ! scp -o StrictHostKeyChecking=no -r "$virtualRootDir" \
+			"${deployHost}:${incomingDir}/stack"
+		then
+			logError "Cannot copy the project to ${deployHost}."
+			return 7
+		fi
+
+		for imageIndex in "${!portableRefs[@]}"; do
+			if ! scp -o StrictHostKeyChecking=no \
+				"${portableFiles[imageIndex]}" \
+				"${deployHost}:${incomingDir}/${imageIndex}.tar.bz"
 			then
-				echo "ERROR:  Failed to backup ${_destinationDir} on ${deployToHost}!" >&2
-				exit 1
+				logError "Cannot copy ${portableRefs[imageIndex]}."
+				return 9
 			fi
+		done
+
+		# Quote each validated argument for the remote shell.  A single
+		# session holds the deployment lock through activation or rollback.
+		printf -v remoteArgs ' %q' "$incomingDir" "$_destinationDir" \
+			"$_dockerGroup" "$_deployStage" "$_startStack" "${portableRefs[@]}"
+
+		if silentSsh "$deployHost" "bash -s --${remoteArgs}" <"$remoteScript"
+		then
+			return 0
+		else
+			activationStatus=$?
 		fi
-		mkdir -p "${_destinationDir}" && \
-			chgrp ${_dockerGroup} "${_destinationDir}" && \
-			chmod 0770 "${_destinationDir}"
-		exit \$?
-EOC
-	if [ 0 -ne $? ]; then
-		errorOut 6 "Deployment to ${_destinationDir} failed on ${deployToHost}!" >&2
-	fi
 
-	# Copy the virtual filesystem to the remote host
-	logLine "Copying files to ${deployToHost}..."
-	scp -o StrictHostKeyChecking=no -r "$virtualRootDir"/* "${deployToHost}":${_destinationDir}/
-	if [ 0 -ne $? ]; then
-		errorOut 7 "Failed to copy source files to ${deployToHost}:${_destinationDir}" >&2
-	fi
-
-	# Fix permissions on the new files and optionally start the service stack
-	logLine "Fixing permissions on ${deployToHost}:${_destinationDir}..."
-	silentSsh "${deployToHost}" <<-EOC
-		chgrp -R ${_dockerGroup} "${_destinationDir}" && \
-			find "${_destinationDir}" -type d -exec chmod 0770 {} \; && \
-			find "${_destinationDir}" -type f -exec chmod 0660 {} \; && \
-			find "${_destinationDir}" -type f -name '*.sh' -exec chmod 0770 {} \;
-		if [ 0 -ne \$? ]; then
-			exit 1
+		# Forward the exact failure code when the remote helper reported it
+		if (( activationStatus >= 60 && activationStatus <= 119 )); then
+			return "$activationStatus"
 		fi
-EOC
-	if [ 0 -ne $? ]; then
-		errorOut 8 "Failed to fix permissions on ${deployToHost}:${_destinationDir}!"
-	fi
 
-	# Optionally deploy the Docker image via portable image files
-	if $_deployPortable; then
-		# Copy the image file(s) and register them on the remote host
-		while IFS=$'\a' read -r imageRef imageID imageFile; do
-			imageName=${imageRef%%:*}
-			shortFileName=$(basename "$imageFile")
-			destinationFile="${_destinationDir}/${shortFileName}"
+		return 10
+	)
+}
 
-			logLine "Copying portable image ${imageFile} to ${deployToHost}..."
-			scp -o StrictHostKeyChecking=no "$imageFile" "${deployToHost}":${_destinationDir}/
-
-			logLine "Registering ${imageName} on ${deployToHost}..."
-			silentSsh "${deployToHost}" <<-EOR
-				docker image load -i ${destinationFile} \
-					&& docker image tag ${imageID} ${imageName}:latest \
-					&& rm -f ${destinationFile}
-				exit $?
-EOR
-			if [ 0 -ne $? ]; then
-				errorOut 9 "Failed to register ${destinationFile} on ${deployToHost}!" >&2
-			fi
-		done < <(tr \\t \\a <"$imageIDFile")
-	else
-		# Pull the image from the Docker Registry
-		logLine "Pulling the image from the Docker Registry on ${deployToHost}..."
-		silentSsh "${deployToHost}" <<-EOS
-			cd "${_destinationDir}"
-			./compose.sh --stage ${_deployStage} pull
-			exit \$?
-EOS
-		if [ 0 -ne $? ]; then
-			errorOut 9 "Failed to pull the image from the Docker Registry on ${deployToHost}!" >&2
-		fi
-	fi
-
-	# Optionally start the service stack
-	if ! $_startStack; then
-		logInfo "The service stack on ${deployToHost} WILL NOT be started; use --start if you want it started automatically during deployment."
-		continue
-	fi
-
-	logLine "Starting the service stack on ${deployToHost}..."
-	silentSsh "${deployToHost}" <<-EOC
-		cd "${_destinationDir}"
-		./start.sh --stage ${_deployStage}
-		exit \$?
-EOC
-	if [ 0 -ne $? ]; then
-		errorOut 10 "Failed to start the service stack on ${deployToHost}:${_destinationDir}!"
+# Finish each deployment before preparing the next destination
+for deployHost in "${_deployToHosts[@]}"; do
+	logInfo "Preparing deployment to ${deployHost}..."
+	prepareAndDeploy "${_deployAsUser}@$deployHost"
+	deployStatus=$?
+	if [ "$deployStatus" -ne 0 ]; then
+		errorOut "$deployStatus" "Deployment failed on $deployHost."
 	fi
 done

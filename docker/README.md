@@ -410,15 +410,116 @@ Remember that you can pass `--help` to any of these scripts to get detailed
 documentation, enabling more advanced use-cases.
 
 * Build images for development (the default):  `./build.sh`
-* Fresh build the image(s) for development and start the stack:
+* Rebuild and start the development stack while preserving its volumes:
   `./build.sh --clean --start`
 * Seperately "up" the stack:  `./start.sh`
 * Check logs:  `./compose.sh logs`
 * Read and follow the logs:  `./compose.sh logs -f`
 * "Down" the stack (preserve artifacts):  `./stop.sh`
-* Destroy the stack and clean up artifacts:  `./stop.sh --clean`
+* Remove the stack and its images while preserving volumes:  `./stop.sh --clean`
 * Deploy the stack without using Docker Hub or any private image repository:
   `./deploy.sh host-1 host-2 host-N`
+
+## Build and Deployment Lifecycle
+
+**Cleanup behavior has changed.**  Previously, `build.sh --clean` removed
+volumes, and `stop.sh --destroy-volumes` implied `--clean`.  After updating
+your project's library reference, **both scripts require both options to
+remove Compose volumes**.  This is a deliberate change to better protect
+important volumes from accidental destruction (i.e.:  databases).
+
+* `--clean` (`-c`) removes the stack and its images while preserving volumes.
+* `--destroy-volumes` (`-y`) alone produces a warning.  The script ignores
+  that option and proceeds with the usual build or stop.
+* `--clean --destroy-volumes` (`-c -y`) also removes the project's named
+  volumes and attached anonymous volumes.  **This can erase database
+  contents.**  Compose leaves external volumes and bind mounts intact.
+
+You can specify the options in either order.  Before requesting volume removal,
+check whether another stage or container uses the same volume by name.
+
+`--retain-images N` controls how many numbered releases the build host
+keeps per image name.  The minimum and default are both 1.  The current
+release always counts, so `--retain-images 2` also keeps the previous
+release.
+
+**Compatibility change.**  Service hooks now start with `errexit` enabled.
+An unhandled failure such as a failed smoke test stops the hook before a
+later successful command can mask the error.  Handle expected failures with
+`if` or `||`.  A hook can use `set +e` to opt out and `set -e` to resume.
+The build does not enable `pipefail`, so you still need to check intermediate
+pipeline commands separately when their failures matter.
+
+```sh
+# build-post-api.sh
+./tests/smoke.sh
+echo "Smoke tests passed."
+```
+
+The following is not new but it has been poorly documented in past releases.
+
+If the hook returns a nonzero status, the build exits with status 13 before
+tagging the image as `latest`, pushing it, or exporting it.  The build may
+already have pushed images for earlier services.  Tools installed in the
+test container do not change the image.  Bind mounts keep their read-only
+setting.  Writes to writable mounts persist on the host.
+
+* A successful test removes its container.  A failed development test leaves
+  its stopped container for inspection.  The build prints the container name and
+  the `docker logs`, `docker diff`, and `docker rm --volumes` commands.  A
+  retained container can contain sensitive environment and test data, so be sure
+  you clean these up as soon as you're done with troubleshooting issues!  If you
+  forget, the next build will destroy them for you.
+* The next development build of that service removes earlier stopped test
+  containers and their anonymous volumes before building.
+  The Docker label key uses the project directory name followed by
+  `.development-hook`.  For example, a project directory named `docker-sample`
+  yields `docker-sample.development-hook`.  The build replaces characters other
+  than letters, digits, dots, underscores, and hyphens with hyphens.  The
+  label value is the full hook path, so cleanup can distinguish services
+  and project directories with the same name even after you delete the hook.
+* In every other stage, hook output goes to the build log, and Docker's
+  `--rm` removes test containers on both success and failure.
+* The project-wide `build-post.sh` runs on the builder after the service
+  loop.  It is independent of the per-service hooks.
+
+### Remote Preparation and Rotation
+
+**This behavior has changed.** Each destination stages deployment to a private
+temporary sibling of the absolute deployment directory.  Use simple directory
+names with letters, digits, dots, underscores, and hyphens.  The staging space
+check covers the bundle.  Docker also needs space for expanded images.  The
+remote helper validates Compose and loads or pulls images before stopping any
+stack.  A directory lock serializes activation.  One target completes before the
+next begins.  Without `--start`, the new deployment is installed but still left
+stopped, as before.
+
+The existing local `deploy-pre.sh` hook is unchanged.  However, three new
+optional scripts in the project root can run on the target from the candidate
+directory.  Each receives the stage, the baked Compose file path, the live
+directory, and the timestamped backup path.  The deployment script allocates
+the backup path before rotating with the previous directory.  The new optional
+deployment hook scripts include:
+
+* `deploy-pre-cutover.sh` runs after preparation and can veto shutdown.
+* `deploy-verify.sh` runs after startup if you requested `--start`.  A failure
+  initiates automatic rollback.
+* `deploy-rollback.sh` runs from the rejected candidate after the prior
+  directory and tags are restored.  Return nonzero to prevent automatic
+  restart, such as when application data requires manual recovery.
+
+After a failed cutover, the helper attempts to stop the candidate, restore
+the old files and tags, and restart a previously running stack.  Review the
+timestamped directories, including any failed candidate.  Application data
+and schema migrations need their own recovery plan.  A host failure or an
+unrecoverable rollback can require manual intervention.  Check for an active
+deployment before clearing a leftover lock.
+
+## Testing
+
+Run `bash docker/tests/portable-images.sh` from the library root.  The tests
+simulate Docker, SSH, and SCP.  They require local installations of YAML
+Path, Python 3, and bzip2.
 
 ## Advanced Topics
 

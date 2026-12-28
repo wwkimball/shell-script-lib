@@ -244,12 +244,13 @@ if $_deployPortable; then
 fi
 
 # Build a temporary filesystem to hold the Docker Compose file and other files
-if ! virtualRootDir=$(mktemp -d); then
+if ! bundleDir=$(mktemp -d); then
 	errorOut 12 "Cannot allocate the temporary deployment directory."
 fi
+virtualRootDir="${bundleDir}/stack"
 virtualLibDir="${virtualRootDir}/lib"
 virtualDockerDir="${virtualRootDir}/docker"
-trap 'rm -rf -- "$virtualRootDir"' EXIT
+trap 'rm -rf -- "$bundleDir"' EXIT
 if ! mkdir -p "$virtualDockerDir"; then
 	errorOut 21 "Cannot create the staging directory."
 fi
@@ -313,7 +314,7 @@ find "${virtualRootDir}" -name '.git*' -exec rm -rf {} \;
 
 # Check for the remote activation script before contacting any destination
 remoteScript="${LIB_DIRECTORY}/docker/scripts/activate-deployment.sh"
-if [ ! -r "$remoteScript" ]; then
+if [ ! -f "$remoteScript" ] || [ ! -r "$remoteScript" ]; then
 	errorOut 15 "Missing remote deployment script!"
 fi
 
@@ -373,8 +374,9 @@ then
 	errorOut 19 "Expected a safe absolute path and Docker group."
 fi
 
-# Allow space for both the stack and its compressed images
-requiredKB=$(du -sk "$virtualRootDir" | awk '{print $1}')
+# Allow space for the stack, activation script, and compressed images
+requiredKB=$(du -sk "$bundleDir" "$remoteScript" |
+	awk '{sum += $1} END {print sum}')
 for archiveFile in "${portableFiles[@]}"; do
 	archiveKB=$(du -k "$archiveFile" | awk '{print $1}')
 	requiredKB=$((requiredKB + archiveKB))
@@ -404,7 +406,8 @@ function removeStagingDirectory() {
 # Stage the validated files and activate the deployment on a single host.
 #
 # Keep the cleanup trap in a subshell.  The parent script has a separate
-# EXIT trap for the local copy of the deployment.
+# EXIT trap for the local copy of the deployment.  Disconnect STDIN for
+# all transfers and remote commands to preserve the caller's input.
 #
 # @param string $1 The user and host passed to SSH.
 #
@@ -446,9 +449,10 @@ function prepareAndDeploy() {
 		fi
 		trap 'removeStagingDirectory "$deployHost" "$incomingDir"' EXIT
 
-		# Keep the archives outside the directory that will become live
-		if ! scp -o StrictHostKeyChecking=no -r "$virtualRootDir" \
-			"${deployHost}:${incomingDir}/stack"
+		# Keep the activation script beside the stack so it remains in
+		# place when the stack moves during cutover or rollback.
+		if ! scp -o StrictHostKeyChecking=no -r \
+			"$virtualRootDir" "$remoteScript" "${deployHost}:${incomingDir}/"
 		then
 			logError "Cannot copy the project to ${deployHost}."
 			return 7
@@ -469,7 +473,10 @@ function prepareAndDeploy() {
 		printf -v remoteArgs ' %q' "$incomingDir" "$_destinationDir" \
 			"$_dockerGroup" "$_deployStage" "$_startStack" "${portableRefs[@]}"
 
-		if silentSsh "$deployHost" "bash -s --${remoteArgs}" <"$remoteScript"
+		# Read commands from a file.  Hooks that read STDIN must receive
+		# EOF without consuming the rest of the activation script.
+		if silentSsh "$deployHost" \
+			"bash '${incomingDir}/activate-deployment.sh'${remoteArgs}"
 		then
 			return 0
 		else
@@ -482,7 +489,7 @@ function prepareAndDeploy() {
 		fi
 
 		return 10
-	)
+	) </dev/null
 }
 
 # Finish each deployment before preparing the next destination

@@ -515,6 +515,11 @@ and schema migrations need their own recovery plan.  A host failure or an
 unrecoverable rollback can require manual intervention.  Check for an active
 deployment before clearing a leftover lock.
 
+On a shared Docker host, a build or pull can move a tag such as `latest`
+before deployment starts.  Rollback can only restore the tag values that
+the helper recorded during preparation.  Keep the previous image available
+by digest or a separate release tag if you need to restore that exact image.
+
 ## Testing
 
 Run `bash docker/tests/portable-images.sh` from the library root.  The tests

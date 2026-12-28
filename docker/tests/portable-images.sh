@@ -65,6 +65,9 @@ YAML
 cat >start.sh <<'STUB'
 #!/bin/bash
 echo start-new >>"$TEST_TRACE"
+if [ "$FAIL_POINT" = read-start ]; then
+	cat >"${TMPDIR}/start-input"
+fi
 test "$FAIL_POINT" != start
 STUB
 
@@ -73,12 +76,13 @@ for hookName in stop deploy-pre-cutover deploy-verify deploy-rollback; do
 #!/bin/bash
 scriptName=$(basename "$0" .sh)
 echo "$scriptName" >>"$TEST_TRACE"
-if [ "$FAIL_POINT" = rollback ]; then
-	case "$scriptName" in
-		deploy-verify) exit 12 ;;
-		deploy-rollback) exit 13 ;;
-	esac
+if [ "$FAIL_POINT" = "read-${scriptName}" ]; then
+	cat >"${TMPDIR}/${scriptName}-input"
 fi
+case "${FAIL_POINT}:${scriptName}" in
+	rollback:deploy-verify|read-deploy-rollback:deploy-verify) exit 12 ;;
+	rollback:deploy-rollback) exit 13 ;;
+esac
 
 test "$FAIL_POINT" != "$scriptName"
 STUB
@@ -275,7 +279,21 @@ STUB
 cat >bin/scp <<'STUB'
 #!/usr/bin/env bash
 if [ "$3" = -r ]; then
-	cp -R "$4" "${5#*:}"
+	remoteDir=${6#*:}
+	if ! cp -R "$4" "$5" "$remoteDir"; then
+		exit 47
+	fi
+
+	# Simulate a clean exit before the new stack has been verified.
+	# Only modify the disposable remote copy of the activation script.
+	if [ "$FAIL_POINT" = incomplete ]; then
+		while IFS= read -r scriptLine; do
+			printf '%s\n' "$scriptLine"
+			if [ "$scriptLine" = candidateInstalled=true ]; then
+				break
+			fi
+		done <"$5" >"${remoteDir}/activate-deployment.sh"
+	fi
 else
 	if [ "$FAIL_POINT" = missing ]; then
 		exit 0
@@ -400,6 +418,19 @@ test ! -d remote.deploy-lock
 test -z "$(find . -name 'remote.incoming.*' -print)"
 grep -q 'tag .* example.invalid:5443/team/app:latest' "$TEST_TRACE"
 
+# A command that reads to EOF must never receive the activation script
+# or consume the caller's input.  Check the outcome even on status zero.
+for scriptName in deploy-verify deploy-pre-cutover stop start; do
+	runTest 0 "read-${scriptName}" "${deployCommand[@]}" target.invalid \
+		<<<"private caller input"
+	test -f "${scriptName}-input"
+	test ! -s "${scriptName}-input"
+	grep -q 'Deployment complete on ' output
+	grep -qx deploy-verify "$TEST_TRACE"
+	assertTraceExcludes '^deploy-rollback$'
+	test ! -d remote.deploy-lock
+done
+
 # Leave the existing stack running on failures before cutover
 printf '#!/bin/bash\necho start-old >>"$TEST_TRACE"\n' >remote/start.sh
 for failureCase in copy:9 missing:81 load:81 registry:98 version:98 \
@@ -420,6 +451,21 @@ for failureCase in tag:94 start:95 deploy-verify:96; do
 	grep -qx start-old "$TEST_TRACE"
 	grep -q start-old remote/start.sh
 done
+
+# A recovery hook also needs an independent input stream
+runTest 96 read-deploy-rollback "${deployCommand[@]}" target.invalid \
+	<<<"private caller input"
+test -f deploy-rollback-input
+test ! -s deploy-rollback-input
+grep -qx start-old "$TEST_TRACE"
+
+# An unfinished cutover must fail even if rollback succeeded
+runTest 107 incomplete "${deployCommand[@]}" target.invalid
+grep -q 'Activation failed with status 107' output
+grep -q 'Rollback completed for ' output
+grep -qx start-old "$TEST_TRACE"
+grep -q start-old remote/start.sh
+test ! -d remote.deploy-lock
 
 # Ordinary builds must fail immediately on either push error
 pushCommand=(bash lib/docker/compose-build.sh

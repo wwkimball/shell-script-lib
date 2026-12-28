@@ -2,9 +2,10 @@
 ################################################################################
 # Activate a prepared Docker Compose deployment on the destination host.
 #
-# compose-deploy.sh sends this script to Bash over SSH.  Keep the deployment
-# lock, image tags, and rollback state in the same session.  Prepare all images
-# before stopping the running stack.  Keep the previous directory on success.
+# compose-deploy.sh copies this script beside the staged stack and runs it
+# over SSH with STDIN disconnected.  Keep the lock, image tags, and rollback
+# state in the same session.  Prepare all images before stopping the running
+# stack.  Keep the previous directory on success.
 #
 # @param string $1 The temporary directory containing the stack and images.
 # @param string $2 The absolute destination directory.
@@ -39,8 +40,8 @@ set -eo pipefail
 ###
 # Report an activation error and end the remote session.
 #
-# Bash receives this script on STDIN.  The common logger's source guard
-# requires a calling file, so report errors directly on STDERR.
+# The remote helper runs independently of the project's logging library.
+# Report errors directly on STDERR.
 #
 # @param integer $1 The failure code reserved for this operation.
 # @param string $2 The diagnostic message.
@@ -378,8 +379,10 @@ function restoreDeployment() {
 #
 # @param integer $1 The exit status captured by the EXIT trap.
 #
-# @return integer Exit with the original status unless rollback itself
-#                 fails.  Report both failures on STDERR in that case.
+# @return integer Preserve the original failure status.  Use 107 if the
+#                 script exited successfully during an unfinished cutover.
+#                 A rollback failure takes precedence.  Report both
+#                 failures on STDERR.
 ##
 function finishDeployment() {
 	local exitStatus=$1
@@ -387,6 +390,11 @@ function finishDeployment() {
 	# Prevent a second invocation while recovering the original deployment
 	trap - EXIT HUP INT TERM
 	if $cutoverStarted; then
+		# An incomplete cutover requires rollback even on a zero exit
+		if [ "$exitStatus" -eq 0 ]; then
+			exitStatus=107
+		fi
+
 		echo "ERROR:  Activation failed with status ${exitStatus}." >&2
 		if restoreDeployment; then
 			echo "Rollback completed for ${TARGET_DIR}." >&2

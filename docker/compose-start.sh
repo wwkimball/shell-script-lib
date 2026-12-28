@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-###############################################################################
+################################################################################
 # Start the Docker Compose stack for a given deployment stage.
 #
 # External control variables:
 # TMPDIR <string> The directory in which to create temporary files like baked
 #                 Docker Compose files.  The default is the system's temporary
 #                 directory.
+# DEPLOY_LOCAL_IMAGES_ONLY <boolean> Set this to true during deployment to
+#                                   start with the prepared images.  The
+#                                   default allows normal Compose behavior.
 #
 # Optional external assets:
 # - start-pre.sh <DEPLOYMENT_STAGE> <BAKED_DOCKER_COMPOSE_FILE>
@@ -34,7 +37,7 @@
 #   become responsive, to run a database migration process, or to run
 #   application-specific initialization scripts within the running container.
 #
-# Copyright 2021, 2024, 2025 William W. Kimball, Jr., MBA, MSIS
+# Copyright 2021, 2024, 2025, 2026 William W. Kimball, Jr., MBA, MSIS
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -47,7 +50,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-###############################################################################
+################################################################################
 # Constants
 MY_VERSION='2025.04.18-1'
 MY_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,7 +69,10 @@ readonly MY_VERSION MY_DIRECTORY PROJECT_DIRECTORY LIB_DIRECTORY \
 	DEPLOY_STAGE_PRODUCTION
 
 # Switch to the project directory to resolve relative paths
-cd "${PROJECT_DIRECTORY}"
+if ! cd "${PROJECT_DIRECTORY}"; then
+	echo "ERROR:  Cannot enter ${PROJECT_DIRECTORY}." >&2
+	exit 13
+fi
 
 # Import the shell helpers
 if ! source "${LIB_DIRECTORY}/shell-helpers.sh"; then
@@ -191,7 +197,9 @@ else
 
 	# Create a temporary file to hold the baked Docker Compose configuration
 	# file.  Ensure it is destroyed when the script exits.
-	bakedComposeFile=$(mktemp)
+	if ! bakedComposeFile=$(mktemp); then
+		errorOut 12 "Cannot allocate the temporary Compose file."
+	fi
 	trap "rm -f $bakedComposeFile" EXIT
 
 	# Bake the Docker Compose configuration file
@@ -229,10 +237,15 @@ if [ -f "$startPreScript" ]; then
 	fi
 fi
 
-# Start the environment
+# Use the images prepared by the deployment script when requested
+declare -a pullOptions=()
+if [ "${DEPLOY_LOCAL_IMAGES_ONLY:-}" = true ]; then
+	pullOptions=(--pull never --no-build)
+fi
+
 if ! dockerCompose "$bakedComposeFile" "" \
 		--profile "$_deployStage" up --detach \
-		--wait --remove-orphans
+		--wait --remove-orphans "${pullOptions[@]}"
 then
 	errorOut 5 "Failed to start the environment!"
 fi
